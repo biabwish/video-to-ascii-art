@@ -11,6 +11,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--levels", type=int, choices=(8,16), default=16)
     args = parser.parse_args()
     if args.output.exists() or args.output.suffix.lower() != ".exe":
         parser.error("请选择尚不存在的 .exe 文件名")
@@ -28,7 +29,7 @@ def main():
         run(*base, "-map", "0:a:0", "-c:a", "copy", "audio.m4a")
         run(*base, "-map", "0:V:0", "-vf", "fps=60,scale=320:180:flags=area",
             "-pix_fmt", "bgr24", "-f", "rawvideo", "frames.bgr")
-        pack(root/"frames.bgr", root/"movie.asc")
+        pack(root/"frames.bgr", root/"movie.asc", args.levels)
         (root/"assets.rc").write_text('101 RCDATA "movie.asc"\n102 RCDATA "audio.m4a"\n', encoding="ascii")
         run("windres", "assets.rc", "-O", "coff", "-o", "assets.o")
         run("g++", "-std=c++17", "-O3", "-Wall", "-Wextra", "-Werror", "-static", "-s",

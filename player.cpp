@@ -36,7 +36,7 @@ struct Blob {
 constexpr unsigned W=320, H=180, cells=W*H, fps=60, tile=12;
 struct Movie {
     Blob src{101};
-    unsigned count, cached=UINT32_MAX;
+    unsigned count, levels, cached=UINT32_MAX;
     Bytes frames;
     DWORD number(size_t offset) const {
         DWORD value;
@@ -46,14 +46,15 @@ struct Movie {
     }
     Movie() {
         count=number(4);
-        require(memcmp(src.data,"ASC1",4)==0 && count>0 && count<10000000);
+        levels = memcmp(src.data,"ASC2",4)==0 ? 16 : 8;
+        require((levels==16 || memcmp(src.data,"ASC1",4)==0) && count>0 && count<10000000);
     }
     // 按播放时钟定位，每次最多解压一秒。校验完整字符矩阵后再交给绘制函数。
     const BYTE* frame(unsigned index) {
         index=std::min(index,count-1);
         unsigned block=index/fps;
         if (block!=cached) {
-            size_t table=8+8*tile*tile+12*block;
+            size_t table=8+levels*tile*tile+12*block;
             size_t start=number(table), length=number(table+4);
             require(start+length<=src.size);
             uLongf size=std::min(fps,count-block*fps)*cells;
@@ -61,7 +62,7 @@ struct Movie {
             require(uncompress(frames.data(), &size, src.data+start, length)==Z_OK && size==frames.size());
             for (unsigned i=cells;i<size;++i) frames[i]^=frames[i-cells];
             require(crc32(0,frames.data(),size)==number(table+8));
-            require(*std::max_element(frames.begin(),frames.end())<8);
+            require(*std::max_element(frames.begin(),frames.end())<levels);
             cached=block;
         }
         return frames.data()+(index%fps)*cells;
@@ -183,12 +184,12 @@ struct Canvas {
     void resize(const Movie& movie,int side) {
         if (side==k) return;
         k=side;
-        glyphs.resize(8*k*k);
+        glyphs.resize(movie.levels*k*k);
         image.resize(cells*k*k);
         auto& h=info.header;
         h.biSize=sizeof(h); h.biWidth=W*k; h.biHeight=-int(H)*k;
         h.biPlanes=1; h.biBitCount=8;
-        for (int g=0;g<8;++g) for (int y=0;y<k;++y) for(int x=0;x<k;++x) {
+        for (unsigned g=0;g<movie.levels;++g) for (int y=0;y<k;++y) for(int x=0;x<k;++x) {
             int sum=0;
             for(int j=0;j<12;++j) for(int i=0;i<12;++i)
                 sum+=movie.src.data[8+g*144+((12*y+j)/k)*12+(12*x+i)/k]-16;

@@ -10,10 +10,10 @@ from video import atlas
 W, H, FPS = 320, 180, 60
 BLOCK = W*H*3*FPS
 
-def encode(raw):
+def encode(raw, count=16):
     bgr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, H, W, 3)
     b,g,r = bgr.astype(np.uint32).transpose(3,0,1,2)
-    levels = ((114*b+587*g+299*r)//32000).astype(np.uint8)
+    levels = ((114*b+587*g+299*r)//(256000//count)).astype(np.uint8)
     # 每秒独立压缩，保留首帧，后续相同的字符变成连续的零。
     delta = levels.copy()
     np.bitwise_xor(levels[1:], levels[:-1], out=delta[1:])
@@ -23,21 +23,23 @@ def encode(raw):
         raise ValueError("帧差分解码校验失败")
     return data, zlib.crc32(levels)
 
-def pack(src, dst):
+def pack(src, dst, levels=16):
+    if levels not in (8,16):
+        raise ValueError("仅支持 8 或 16 档")
     size = src.stat().st_size
     count, rem = divmod(size, W*H*3)
     if not count or rem:
         raise ValueError("输入帧不完整")
     blocks = (count+FPS-1)//FPS
     with src.open("rb") as f, dst.open("wb") as out, ThreadPoolExecutor(5) as pool:
-        out.write(struct.pack("<4sI", b"ASC1", count))
-        out.write(atlas(12, "consolab.ttf"))
+        out.write(struct.pack("<4sI", b"ASC2" if levels == 16 else b"ASC1", count))
+        out.write(atlas(12, "consolab.ttf", levels))
         table = out.tell()
         out.write(bytes(12*blocks))
         index = []
         pending = []
         for i in range(blocks):
-            pending.append(pool.submit(encode, f.read(BLOCK)))
+            pending.append(pool.submit(encode, f.read(BLOCK), levels))
             if len(pending) == 6 or i+1 == blocks:
                 for task in pending:
                     data, crc = task.result()
@@ -53,5 +55,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("src", type=Path)
     parser.add_argument("dst", type=Path)
+    parser.add_argument("--levels", type=int, choices=(8,16), default=16)
     args = parser.parse_args()
-    pack(args.src, args.dst)
+    pack(args.src, args.dst, args.levels)

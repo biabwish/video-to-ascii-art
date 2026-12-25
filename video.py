@@ -8,7 +8,8 @@ import subprocess as sp
 import tempfile
 from PIL import Image, ImageFont, ImageDraw
 
-TABLE = " -~=oe#@"
+LEGACY_TABLE = " -~=oe#@"
+TABLE = " .-:~=*?xeX#B&Q@"
 
 def renderer(path, work):
     if path.is_file():
@@ -25,15 +26,35 @@ def renderer(path, work):
             Path(__file__).with_name("render.c"), "-o", binary], env=env, check=True)
     return binary.resolve()
 
-def atlas(k, font):
+def atlas(k, font, levels=8):
+    # 保留八级默认值，兼容读取固定长度字模的旧播放器。
     face = ImageFont.truetype(font, 64)
-    data = bytearray()
-    for c in TABLE:
+    tiles = []
+    for c in (TABLE if levels == 16 else LEGACY_TABLE):
         tile = Image.new("L", (44, 62), 0)
         ImageDraw.Draw(tile).text((22, 48), c, font=face, anchor="ms", fill=255)
         # 缩小后转换为视频有限范围的亮度。
-        data.extend(16 + (v * 219 + 127)//255 for v in
-                    tile.resize((k,k), Image.Resampling.LANCZOS).tobytes())
+        tiles.append(bytes((v * 219 + 127)//255 for v in
+                           tile.resize((k,k), Image.Resampling.LANCZOS).tobytes()))
+    if levels == 8:
+        return bytes(v + 16 for tile in tiles for v in tile)
+    if levels != 16:
+        raise ValueError("仅支持 8 或 16 档")
+    # 字体和字号会改变亮度。每次启动只校准一次，保持黑底和峰值。
+    tiles.sort(key=sum)
+    peak = sum(tiles[-1])
+    data = bytearray()
+    for i, tile in enumerate(tiles):
+        target = round(peak*i/15)
+        lo, hi = 0.0, 219.0
+        for _ in range(19):
+            gain = (lo + hi)/2
+            scaled = bytes(min(219, round(gain*v)) for v in tile)
+            if sum(scaled) < target:
+                lo = gain
+            else:
+                hi = gain
+        data.extend(16+v for v in scaled)
     return data
 
 def probe(ff, path):
@@ -56,6 +77,7 @@ def main():
     p.add_argument("--cell", type=int, default=12)
     p.add_argument("--font", default="consolab.ttf" if os.name=="nt" else "DejaVuSansMono-Bold.ttf")
     p.add_argument("--amd", action="store_true")
+    p.add_argument("--levels", type=int, choices=(8,16), default=16)
     p.add_argument("--fps")
     p.add_argument("--renderer", type=Path, default=Path(__file__).with_name("render.exe" if os.name=="nt" else "render"))
     a = p.parse_args()
@@ -72,7 +94,7 @@ def main():
         p.error("宽高需为偶数且不超过 16384，字符格大小为 6 到 64")
     cols,rows = (w+k-1)//k,(h+k-1)//k
     print(f"{w}x{h} @ {fps} fps, {cols}x{rows} cells", flush=True)
-    tiles = atlas(k,a.font)
+    tiles = atlas(k,a.font,a.levels)
     base = [ff,"-nostdin","-hide_banner","-loglevel","error","-xerror"]
     decode = base+["-i",a.input,"-map","0:V:0","-vf",f"fps={fps},scale={cols}:{rows}:flags=area",
                    "-pix_fmt","bgr24","-f","rawvideo","pipe:1"]
@@ -88,7 +110,7 @@ def main():
         try:
             d = sp.Popen(decode,stdout=sp.PIPE)
             procs.append(d)
-            r = sp.Popen([binary,str(w),str(h),str(k)],stdin=sp.PIPE,stdout=sp.PIPE)
+            r = sp.Popen([binary,str(w),str(h),str(k),str(a.levels)],stdin=sp.PIPE,stdout=sp.PIPE)
             procs.append(r)
             e = sp.Popen(encode+[target],stdin=r.stdout)
             procs.append(e)
