@@ -6,10 +6,15 @@ import re
 import shutil
 import subprocess as sp
 import tempfile
+import sys
+import threading
+import time
+from fractions import Fraction
 from PIL import Image, ImageFont, ImageDraw
 
 LEGACY_TABLE = " -~=oe#@"
 TABLE = " .-:~=*?xeX#B&Q@"
+VERSION = "1.0.0"
 
 def renderer(path, work):
     if path.is_file():
@@ -68,27 +73,88 @@ def probe(ff, path):
     if re.search(r"rotation of -?(?:90|270)\.", info):
         w,h = h,w
     fps = {"23.98":"24000/1001","29.97":"30000/1001","59.94":"60000/1001"}.get(rate[1],rate[1])
-    return w,h,fps
+    match = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", info)
+    duration = (int(match[1])*3600 + int(match[2])*60 + float(match[3])) if match else None
+    return w,h,fps,duration
+
+
+def clock(seconds):
+    minutes, sec = divmod(max(0, round(seconds)), 60)
+    return f"{minutes//60:02}:{minutes%60:02}:{sec:02}"
+
+
+class Progress:
+    """按编码器实际输出帧数更新，文件封装成功后才显示完成。"""
+    def __init__(self, duration, fps):
+        self.duration = duration
+        self.fps = fps
+        self.start = time.monotonic()
+        self.frames = 0
+
+    def show(self, done=False):
+        media = self.frames / self.fps
+        speed = media / max(time.monotonic() - self.start, 0.001)
+        if self.duration or done:
+            ratio = 1 if done else min(0.999, media / self.duration)
+            filled = int(ratio * 20)
+            bar = "#" * filled + "-" * (20 - filled)
+            prefix = f"[{bar}] {ratio:5.1%}"
+        else:
+            prefix = "[--.-%]"
+        eta = clock((self.duration-media)/speed) if self.duration and speed else "--:--:--"
+        if done:
+            eta = "00:00:00"
+        text = f"{prefix} {clock(media)}  {self.frames} frames  {speed:.2f}x  ETA {eta}"
+        interactive = sys.stderr.isatty()
+        print(text, file=sys.stderr, end="\r" if interactive and not done else "\n", flush=True)
+
+    def read(self, pipe):
+        # stdout 专门承载 FFmpeg 的键值对，诊断信息仍走 stderr。
+        with pipe:
+            for line in pipe:
+                key, _, value = line.strip().partition(b"=")
+                if key == b"frame" and value.strip().isdigit():
+                    self.frames = int(value)
+                elif key == b"progress":
+                    self.show()
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("input", type=Path)
-    p.add_argument("output", type=Path)
-    p.add_argument("--cell", type=int, default=12)
-    p.add_argument("--font", default="consolab.ttf" if os.name=="nt" else "DejaVuSansMono-Bold.ttf")
-    p.add_argument("--amd", action="store_true")
-    p.add_argument("--levels", type=int, choices=(8,16), default=16)
-    p.add_argument("--fps")
-    p.add_argument("--renderer", type=Path, default=Path(__file__).with_name("render.exe" if os.name=="nt" else "render"))
+    p.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    p.add_argument("input", type=Path, help="输入视频路径")
+    p.add_argument("output", type=Path, nargs="?", help="输出 MP4，默认在原文件旁生成 文件名-ascii.mp4")
+    p.add_argument("-o","--output", dest="destination", type=Path, help="指定输出 MP4 路径")
+    p.add_argument("--cell", type=int, default=12, help="字符格边长 6–64 像素，默认 12")
+    p.add_argument("--font", default="consolab.ttf" if os.name=="nt" else "DejaVuSansMono-Bold.ttf", help="等宽字体路径")
+    p.add_argument("--amd", action="store_true", help="使用 AMD AMF 硬件编码，默认 CPU")
+    p.add_argument("--levels", type=int, choices=(8,16), default=16, help="灰度档数，默认 16")
+    p.add_argument("--fps", help="指定输出帧率，如 30 或 30000/1001")
+    p.add_argument("--renderer", type=Path, default=Path(__file__).with_name("render.exe" if os.name=="nt" else "render"), help=argparse.SUPPRESS)
     a = p.parse_args()
+    if not a.input.is_file():
+        p.error(f"找不到输入视频 {a.input}")
+    if a.output and a.destination:
+        p.error("只能指定一个输出路径")
+    a.input = a.input.resolve()
+    a.output = a.output or a.destination or a.input.with_name(a.input.stem+"-ascii.mp4")
     if a.output.exists() or a.output.suffix.lower() != ".mp4":
         p.error("请指定尚不存在的 .mp4 输出文件")
-    ff = os.getenv("FFMPEG") or shutil.which("ffmpeg")
+    bundled = Path(sys.executable).with_name("ffmpeg.exe")
+    ff = os.getenv("FFMPEG") or (str(bundled) if getattr(sys,"frozen",False) and bundled.is_file() else shutil.which("ffmpeg"))
     if not ff:
+        if getattr(sys, "frozen", False):
+            p.error("找不到 ffmpeg.exe，请完整解压发布包")
         from imageio_ffmpeg import get_ffmpeg_exe
         ff = get_ffmpeg_exe()
-    w,h,fps = probe(ff,a.input)
+    w,h,fps,duration = probe(ff,a.input)
     fps = a.fps or fps
+    try:
+        rate = Fraction(fps)
+        if rate <= 0:
+            raise ValueError
+    except (ValueError,ZeroDivisionError):
+        p.error("帧率必须是正数或正分数")
+    fps = str(rate)
     k = a.cell
     if (w|h)%2 or max(w,h)>16384 or not 6<=k<=64:
         p.error("宽高需为偶数且不超过 16384，字符格大小为 6 到 64")
@@ -100,10 +166,15 @@ def main():
                    "-pix_fmt","bgr24","-f","rawvideo","pipe:1"]
     codec = (["-c:v","h264_amf","-quality","speed","-rc","cqp","-qp_i","16","-qp_p","18"]
              if a.amd else ["-c:v","libx264","-preset","veryfast","-crf","16"])
-    encode = base+["-stats","-f","rawvideo","-pixel_format","nv12","-video_size",f"{w}x{h}",
+    encode = base+["-nostats","-stats_period","0.35","-progress","pipe:1",
+                   "-f","rawvideo","-pixel_format","nv12","-video_size",f"{w}x{h}",
                    "-framerate",fps,"-i","pipe:0","-i",a.input,"-map","0:v","-map","1:a?",
                    *codec,"-c:a","copy","-movflags","+faststart"]
     procs = []
+    monitor = None
+    a.output.parent.mkdir(parents=True, exist_ok=True)
+    progress = Progress(duration, float(rate))
+    progress.show()
     with tempfile.TemporaryDirectory(dir=a.output.parent) as tmp:
         target = Path(tmp)/"render.mp4"
         binary = renderer(a.renderer, tmp)
@@ -112,21 +183,39 @@ def main():
             procs.append(d)
             r = sp.Popen([binary,str(w),str(h),str(k),str(a.levels)],stdin=sp.PIPE,stdout=sp.PIPE)
             procs.append(r)
-            e = sp.Popen(encode+[target],stdin=r.stdout)
+            e = sp.Popen(encode+[target],stdin=r.stdout,stdout=sp.PIPE)
             procs.append(e)
             r.stdout.close()
+            monitor = threading.Thread(target=progress.read, args=(e.stdout,))
+            monitor.start()
             with r.stdin, d.stdout:
                 r.stdin.write(tiles)
                 shutil.copyfileobj(d.stdout,r.stdin,1024*1024)
             for proc in procs:
                 if proc.wait():
                     raise RuntimeError(f"转换失败，退出码 {proc.returncode}")
+            monitor.join()
+            if not progress.frames:
+                raise RuntimeError("视频没有可输出的帧")
             target.rename(a.output)
+            progress.show(done=True)
+            print(f"已保存 {a.output.resolve()}")
         finally:
             for proc in procs:
                 if proc.poll() is None:
                     proc.kill()
+            for proc in procs:
                 proc.wait()
+            if monitor:
+                monitor.join()
 
 if __name__ == "__main__":
-    main()
+    for stream in (sys.stdout, sys.stderr):
+        if not stream.isatty():
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("已取消")
+    except (OSError, ValueError, RuntimeError, sp.CalledProcessError) as exc:
+        sys.exit(f"转换失败，{exc}")

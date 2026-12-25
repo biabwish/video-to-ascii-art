@@ -1,5 +1,29 @@
 # Video to ASCII Art
 
+## Windows x64 命令行版
+
+从 [GitHub Releases](https://github.com/biabwish/video-to-ascii-art/releases) 下载 Windows x64 ZIP 并完整解压。保留同目录下的 `video-ascii.exe` 和 `ffmpeg.exe`，无需另装 Python 或编译器。在解压目录打开 PowerShell，执行
+
+```powershell
+.\video-ascii.exe "D:\视频\片段.mp4"
+.\video-ascii.exe "D:\视频\片段.mp4" -o "D:\输出\字符画.mp4" --levels 16 --cell 12
+.\video-ascii.exe "input.mp4" "legacy.mp4" --levels 8 --amd
+.\video-ascii.exe --help
+```
+
+只提供输入路径时，结果保存在原视频旁，名称为 `片段-ascii.mp4`。程序自动创建输出目录，若同名文件已存在则停止。默认使用 CPU，AMD 显卡可选 `--amd`。输入路径含空格时请使用双引号。
+
+进度栏显示完成百分比、已编码的视频时长、帧数、处理速度和预计剩余时间（ETA）。速度 2x 表示每秒处理两秒画面。总时长取自容器，可能受尾音影响。时长未知时显示已处理帧数和速度，保存成功后才显示 100%。按 Ctrl+C 取消。进度写入标准错误，成功后在标准输出显示文件位置。
+
+### 从源码打包 CLI
+
+使用 Windows x64 Python、MinGW-w64 GCC 和 GPLv3 文本。打包目录需有足够空间容纳 Python 临时文件和 FFmpeg。
+
+```powershell
+python -m pip install -r requirements.txt pyinstaller
+python build_cli.py dist --gpl "D:\licenses\GPL-3.0.txt"
+```
+
 ## Windows 单文件播放器
 
 双击封装好的 EXE 即可播放，无需原片、Python 或 FFmpeg。支持带媒体功能的 64 位 Windows 10/11。空格暂停或继续，左右方向键跳转 5 秒，Home 从头播放，F、F11 或双击切换全屏，Esc 退出全屏或关闭。无音频设备时静音播放。
@@ -12,7 +36,7 @@
 
 逐帧把视频转成黑底白字的 H.264 MP4，输出保留完整画幅。默认每个字符占 12 × 12 像素，3840 × 2160 的视频每帧显示 320 列、180 行。减小 `--cell` 会保留更多图像细节，增大它会让字符更容易辨认。
 
-## 运行
+## 从源码运行
 
 Windows 版本需要 Python 3.10 以上和 Consolas 粗体。安装依赖后，可将视频拖到 `convert.cmd` 上，结果保存在原视频旁，文件名以 `-ascii.mp4` 结尾。拖放默认启用 AMD AMF。若设备不支持 AMF，使用下面第一条转换命令走 CPU 编码。
 
