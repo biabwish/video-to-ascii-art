@@ -5,7 +5,7 @@ if "%~1"=="" (
   pause
   exit /b 1
 )
-python "%~dp0video.py" "%~f1" "%~dpn1-ascii.mp4" --amd
+python "%~dp0video.py" "%~f1" "%~dpn1-ascii.mp4"
 if errorlevel 1 (
   pause
   exit /b 1

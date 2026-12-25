@@ -14,7 +14,43 @@ from PIL import Image, ImageFont, ImageDraw
 
 LEGACY_TABLE = " -~=oe#@"
 TABLE = " .-:~=*?xeX#B&Q@"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+
+HARDWARE = ("nvidia", "amd", "intel")
+ENCODERS = {
+    "nvidia": ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "18", "-b:v", "0"],
+    "amd": ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "16", "-qp_p", "18"],
+    "intel": ["-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "18", "-look_ahead", "0"],
+    "cpu": ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16"],
+}
+
+
+def probe_encoder(ff, device, w, h, fps):
+    # 用正式转码的尺寸、帧率、NV12 格式和编码参数生成两帧，兼顾驱动和会话限制。
+    cmd = [ff, "-nostdin", "-v", "error", "-xerror", "-f", "lavfi",
+           "-i", f"color=s={w}x{h}:r={fps},format=nv12", "-frames:v", "2",
+           *ENCODERS[device], "-f", "h264", "pipe:1"]
+    try:
+        result = sp.run(cmd, capture_output=True, timeout=12)
+    except sp.TimeoutExpired:
+        return "试编码超时"
+    if result.returncode == 0 and result.stdout:
+        return None
+    errors = result.stderr.decode(errors="replace").strip().splitlines()
+    return errors[0] if errors else "未生成 H.264 视频数据"
+
+
+def select_encoder(ff, requested, w, h, fps):
+    if requested == "cpu":
+        return "cpu"
+    for device in HARDWARE if requested == "auto" else (requested,):
+        error = probe_encoder(ff, device, w, h, fps)
+        if error is None:
+            return device
+        if requested != "auto":
+            raise RuntimeError(f"{ENCODERS[device][1]} 不可用，{error}。请改用 --gpu auto 或 --gpu cpu")
+    print("未检测到可用的硬件编码器，回退到 CPU。", file=sys.stderr)
+    return "cpu"
 
 def renderer(path, work):
     if path.is_file():
@@ -126,7 +162,11 @@ def main():
     p.add_argument("-o","--output", dest="destination", type=Path, help="指定输出 MP4 路径")
     p.add_argument("--cell", type=int, default=12, help="字符格边长 6–64 像素，默认 12")
     p.add_argument("--font", default="consolab.ttf" if os.name=="nt" else "DejaVuSansMono-Bold.ttf", help="等宽字体路径")
-    p.add_argument("--amd", action="store_true", help="使用 AMD AMF 硬件编码，默认 CPU")
+    gpu = p.add_mutually_exclusive_group()
+    gpu.add_argument("--gpu", choices=("auto", *HARDWARE, "cpu"), default="auto",
+                     help="H.264 编码器，默认自动检测 NVIDIA、AMD、Intel，均不可用时使用 CPU")
+    gpu.add_argument("--amd", action="store_const", const="amd", dest="gpu",
+                     help="兼容旧版，等同于 --gpu amd")
     p.add_argument("--levels", type=int, choices=(8,16), default=16, help="灰度档数，默认 16")
     p.add_argument("--fps", help="指定输出帧率，如 30 或 30000/1001")
     p.add_argument("--renderer", type=Path, default=Path(__file__).with_name("render.exe" if os.name=="nt" else "render"), help=argparse.SUPPRESS)
@@ -164,8 +204,26 @@ def main():
     base = [ff,"-nostdin","-hide_banner","-loglevel","error","-xerror"]
     decode = base+["-i",a.input,"-map","0:V:0","-vf",f"fps={fps},scale={cols}:{rows}:flags=area",
                    "-pix_fmt","bgr24","-f","rawvideo","pipe:1"]
-    codec = (["-c:v","h264_amf","-quality","speed","-rc","cqp","-qp_i","16","-qp_p","18"]
-             if a.amd else ["-c:v","libx264","-preset","veryfast","-crf","16"])
+    if a.gpu != "cpu":
+        print("正在试编码检测硬件支持…", file=sys.stderr, flush=True)
+    device = select_encoder(ff, a.gpu, w, h, fps)
+    print(f"编码器 {device} ({ENCODERS[device][1]})", flush=True)
+    try:
+        convert(a, base, decode, tiles, w, h, fps, duration, device)
+    except EncoderStartError:
+        if a.gpu != "auto" or device == "cpu":
+            raise
+        print("\n硬件编码启动失败，使用 CPU 重试 (libx264)。", file=sys.stderr, flush=True)
+        convert(a, base, decode, tiles, w, h, fps, duration, "cpu")
+
+
+class EncoderStartError(RuntimeError):
+    pass
+
+
+def convert(a, base, decode, tiles, w, h, fps, duration, device):
+    codec = ENCODERS[device]
+    k = a.cell
     encode = base+["-nostats","-stats_period","0.35","-progress","pipe:1",
                    "-f","rawvideo","-pixel_format","nv12","-video_size",f"{w}x{h}",
                    "-framerate",fps,"-i","pipe:0","-i",a.input,"-map","0:v","-map","1:a?",
@@ -173,7 +231,7 @@ def main():
     procs = []
     monitor = None
     a.output.parent.mkdir(parents=True, exist_ok=True)
-    progress = Progress(duration, float(rate))
+    progress = Progress(duration, float(Fraction(fps)))
     progress.show()
     with tempfile.TemporaryDirectory(dir=a.output.parent) as tmp:
         target = Path(tmp)/"render.mp4"
@@ -200,6 +258,19 @@ def main():
             target.rename(a.output)
             progress.show(done=True)
             print(f"已保存 {a.output.resolve()}")
+        except (BrokenPipeError, RuntimeError) as exc:
+            # 仅对首帧前退出的编码进程重试，避免长视频中途失败后整片重做。
+            if monitor and not progress.frames:
+                # Windows 上管道关闭可能早于 FFmpeg 进程退出。
+                try:
+                    code = e.wait(timeout=4)
+                except sp.TimeoutExpired:
+                    code = None
+                if code:
+                    monitor.join()
+                    if not progress.frames:
+                        raise EncoderStartError(f"{codec[1]} 启动失败") from exc
+            raise
         finally:
             for proc in procs:
                 if proc.poll() is None:

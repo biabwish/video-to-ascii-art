@@ -7,11 +7,24 @@
 ```powershell
 .\video-ascii.exe "D:\视频\片段.mp4"
 .\video-ascii.exe "D:\视频\片段.mp4" -o "D:\输出\字符画.mp4" --levels 16 --cell 12
-.\video-ascii.exe "input.mp4" "legacy.mp4" --levels 8 --amd
+.\video-ascii.exe "input.mp4" "legacy.mp4" --levels 8 --gpu nvidia
 .\video-ascii.exe --help
 ```
 
-只提供输入路径时，结果保存在原视频旁，名称为 `片段-ascii.mp4`。程序自动创建输出目录，若同名文件已存在则停止。默认使用 CPU，AMD 显卡可选 `--amd`。输入路径含空格时请使用双引号。
+只提供输入路径时，结果保存在原视频旁，名称为 `片段-ascii.mp4`。程序自动创建输出目录，若同名文件已存在则停止。输入路径含空格时请使用双引号。
+
+### 选择 H.264 编码器
+
+默认使用 `--gpu auto`。程序按 NVIDIA、AMD、Intel 的顺序，使用输出尺寸和帧率试编码两帧 NV12 图像。通过后会显示选中的编码器。如果全部失败，或自动选中的硬件编码进程在报告首帧前启动失败，程序会尝试 CPU。转码中途失败不会自动重做整片。
+
+| 参数 | 编码器 |
+| --- | --- |
+| `--gpu nvidia` | NVIDIA NVENC（h264_nvenc） |
+| `--gpu amd` 或 `--amd` | AMD AMF（h264_amf） |
+| `--gpu intel` | Intel Quick Sync Video（h264_qsv） |
+| `--gpu cpu` | libx264，跳过硬件检测 |
+
+手动指定硬件时需要对应的显卡和驱动。试编码失败会提示原因并退出，方便排查驱动问题。硬件加速仅用于视频编码，解码、缩放及字符渲染仍使用 CPU。
 
 进度栏显示完成百分比、已编码的视频时长、帧数、处理速度和预计剩余时间（ETA）。速度 2x 表示每秒处理两秒画面。总时长取自容器，可能受尾音影响。时长未知时显示已处理帧数和速度，保存成功后才显示 100%。按 Ctrl+C 取消。进度写入标准错误，成功后在标准输出显示文件位置。
 
@@ -38,12 +51,12 @@ python build_cli.py dist --gpl "D:\licenses\GPL-3.0.txt"
 
 ## 从源码运行
 
-Windows 版本需要 Python 3.10 以上和 Consolas 粗体。安装依赖后，可将视频拖到 `convert.cmd` 上，结果保存在原视频旁，文件名以 `-ascii.mp4` 结尾。拖放默认启用 AMD AMF。若设备不支持 AMF，使用下面第一条转换命令走 CPU 编码。
+Windows 版本需要 Python 3.10 以上和 Consolas 粗体。安装依赖后，可将视频拖到 `convert.cmd` 上，自动选择编码器。结果保存在原视频旁，文件名以 `-ascii.mp4` 结尾。
 
 ```powershell
 python -m pip install -r requirements.txt
 python video.py input.mp4 output.mp4
-python video.py input.mp4 output-amd.mp4 --amd --cell 12
+python video.py input.mp4 output-intel.mp4 --gpu intel --cell 12
 python video.py input.mp4 legacy.mp4 --levels 8
 ```
 
